@@ -39,6 +39,8 @@ const State = {
   // Seeker
   bullets: 0,
   hiders:  [],
+  phase: 'lobby',
+  isHost: false,
 };
 
 // ── DOM 參考 ──────────────────────────────────────────────
@@ -398,7 +400,9 @@ function showToast(msg, type = 'info', duration = 3000) {
   const icons = { info: 'ℹ️', success: '✅', error: '❌', warning: '⚠️' };
   const el = document.createElement('div');
   el.className = `toast toast--${type}`;
-  el.innerHTML = `<span>${icons[type]||''}</span><span>${msg}</span>`;
+  const icon = document.createElement('span'); icon.textContent = icons[type] || '';
+  const text = document.createElement('span'); text.textContent = msg;
+  el.append(icon, text);
   $('toast-container').appendChild(el);
   setTimeout(() => {
     el.classList.add('toast--out');
@@ -510,29 +514,71 @@ function renderPublicRooms(rooms) {
 // ══════════════════════════════════════════════════════════
 // ■ Socket.IO 事件
 // ══════════════════════════════════════════════════════════
+function saveSession(roomId, playerId, token) {
+  try { localStorage.setItem('hidecatcat-session', JSON.stringify({ roomId, playerId, token })); } catch {}
+}
+function loadSession() {
+  try { return JSON.parse(localStorage.getItem('hidecatcat-session')); } catch { return null; }
+}
+function applyHostState(isHost) {
+  State.isHost = !!isHost;
+  $('input-hider-time').disabled = !State.isHost;
+  $('input-seeker-time').disabled = !State.isHost;
+  $('room-settings').style.opacity = State.isHost ? '1' : '0.6';
+}
 socket.on('connect', () => {
-  State.myId = socket.id;
   socket.emit('getRooms');
+  const sess = loadSession();
+  if (sess?.roomId && sess?.token && !State.roomId) {
+    socket.emit('reconnectRoom', { roomId: sess.roomId, token: sess.token });
+  }
+});
+socket.on('reconnectFailed', () => {
+  try { localStorage.removeItem('hidecatcat-session'); } catch {}
+});
+socket.on('reconnectSuccess', async (data) => {
+  State.roomId = data.roomId;
+  State.myId = data.playerId;
+  State.myRole = data.role;
+  State.seekerId = data.seekerId;
+  State.phase = data.phase;
+  State.bullets = data.bullets || 0;
+  State.hiders = data.hiders || [];
+  if (data.mapIndex !== null && data.mapIndex !== undefined) State.mapIndex = data.mapIndex;
+  if (data.seekerMapIndex !== null && data.seekerMapIndex !== undefined) State.seekerMapIndex = data.seekerMapIndex;
+  $('room-id-value').textContent = data.roomId;
+  if (data.hiderTime) $('input-hider-time').value = data.hiderTime;
+  if (data.seekerTime) $('input-seeker-time').value = data.seekerTime;
+  applyHostState(data.isHost);
+  renderPlayerList(data.players);
+  showToast('已重新連線，回到原本座位', 'success');
+  if (data.phase === 'lobby' || !data.role) { showScreen('lobby'); return; }
+  await initGameScreen(data.role);
+  if (data.phase === 'seeker') {
+    if (data.role === 'seeker') {
+      await loadMap(`/map/${State.mapList[State.mapIndex]}`);
+      renderHiders(State.hiders);
+    }
+    enterSeekerPhase(State.hiders, State.bullets);
+  }
 });
 
-socket.on('roomCreated', ({ roomId, players, isHost }) => {
+socket.on('roomCreated', ({ roomId, players, isHost, playerId, token }) => {
   State.roomId = roomId;
-  State.isHost = isHost;
+  State.myId = playerId;
+  saveSession(roomId, playerId, token);
   $('room-id-value').textContent = roomId;
-  $('input-hider-time').disabled = !isHost;
-  $('input-seeker-time').disabled = !isHost;
-  $('room-settings').style.opacity = isHost ? '1' : '0.6';
+  applyHostState(isHost);
   renderPlayerList(players);
   showScreen('lobby');
   showToast(`房間 ${roomId} 已建立！`, 'success');
 });
-socket.on('joinSuccess', ({ roomId, players, isHost }) => {
+socket.on('joinSuccess', ({ roomId, players, isHost, playerId, token }) => {
   State.roomId = roomId;
-  State.isHost = isHost;
+  State.myId = playerId;
+  saveSession(roomId, playerId, token);
   $('room-id-value').textContent = roomId;
-  $('input-hider-time').disabled = !isHost;
-  $('input-seeker-time').disabled = !isHost;
-  $('room-settings').style.opacity = isHost ? '1' : '0.6';
+  applyHostState(isHost);
   renderPlayerList(players);
   showScreen('lobby');
   showToast(`已加入房間 ${roomId}`, 'success');
@@ -561,10 +607,16 @@ socket.on('playerJoined', ({ players }) => {
   renderPlayerList(players);
   showToast(`${n?.nickname} 加入了房間`, 'info');
 });
-socket.on('playerLeft', ({ players, leftId }) => {
+socket.on('playerLeft', ({ players, leftId, hostId }) => {
   const n = State.players.find(p => p.id === leftId);
   renderPlayerList(players);
+  if (hostId) applyHostState(hostId === State.myId);
   if (n) showToast(`${n.nickname} 離開了房間`, 'warning');
+});
+socket.on('playerDisconnected', ({ players, leftId }) => {
+  const n = State.players.find(p => p.id === leftId);
+  renderPlayerList(players);
+  if (n && leftId !== State.myId) showToast(`${n.nickname} 斷線，保留座位 30 秒…`, 'warning');
 });
 socket.on('playerReadyUpdate', ({ players }) => {
   renderPlayerList(players);
@@ -580,9 +632,10 @@ socket.on('playerReadyUpdate', ({ players }) => {
 // ── 遊戲開始 ──────────────────────────────────────────────
 socket.on('gameStart', ({ role, seekerId, mapIndex, seekerMapIndex, players }) => {
   State.myRole        = role;
+  State.phase         = 'hider';
   State.seekerId      = seekerId;
-  State.mapIndex      = mapIndex;
-  State.seekerMapIndex = seekerMapIndex;
+  if (mapIndex !== null && mapIndex !== undefined) State.mapIndex = mapIndex;
+  if (seekerMapIndex !== null && seekerMapIndex !== undefined) State.seekerMapIndex = seekerMapIndex;
   State.players       = players;
   showRoleReveal(role, seekerId, players);
 });
@@ -595,9 +648,11 @@ socket.on('timerUpdate', ({ remaining }) => {
 });
 
 // ── Seeker 階段開始 ───────────────────────────────────────
-socket.on('seekerPhaseStart', async ({ hiders, bullets, seekerId }) => {
+socket.on('seekerPhaseStart', async ({ hiders, bullets, seekerId, mapIndex }) => {
   State.hiders  = hiders;
   State.bullets = bullets;
+  State.phase   = 'seeker';
+  if (mapIndex !== null && mapIndex !== undefined) State.mapIndex = mapIndex;
 
   if (State.myRole === 'seeker') {
     // 換成真實地圖
@@ -645,10 +700,12 @@ socket.on('shotMissed', ({ x, y, bullets }) => {
 });
 
 // ── 遊戲結束 ──────────────────────────────────────────────
-socket.on('gameOver', ({ winner, players }) => showResult(winner, players));
+socket.on('gameOver', ({ winner, players }) => { State.phase = 'result'; showResult(winner, players); });
 
-socket.on('returnToLobby', ({ players }) => {
+socket.on('returnToLobby', ({ players, hostId }) => {
   State.myRole = null;
+  State.phase = 'lobby';
+  if (hostId) applyHostState(hostId === State.myId);
   togglePanMode(false);
   $('btn-pan-mode').textContent = '🖐️';
   renderPlayerList(players);
@@ -1012,7 +1069,21 @@ function compositeAndSubmit() {
   const ctx = off.getContext('2d');
   ctx.drawImage(stickCanvas, 0, 0);
   ctx.drawImage(drawCanvas,  0, 0);
-  const imageDataUrl = off.toDataURL('image/png');
+  // 縮小後再送：最長邊 1280，WebP 保留透明度且檔案小很多
+  const MAX_DIM = 1280;
+  const scale = Math.min(1, MAX_DIM / Math.max(iw, ih));
+  let imageDataUrl;
+  if (scale < 1) {
+    const small = document.createElement('canvas');
+    small.width = Math.round(iw * scale);
+    small.height = Math.round(ih * scale);
+    small.getContext('2d').drawImage(off, 0, 0, small.width, small.height);
+    imageDataUrl = small.toDataURL('image/webp', 0.85);
+    if (!imageDataUrl.startsWith('data:image/webp')) imageDataUrl = small.toDataURL('image/png');
+  } else {
+    imageDataUrl = off.toDataURL('image/webp', 0.85);
+    if (!imageDataUrl.startsWith('data:image/webp')) imageDataUrl = off.toDataURL('image/png');
+  }
 
   // 計算精確碰撞框
   const norm = stageToNorm(State.stickmanPos.x, State.stickmanPos.y);
@@ -1187,17 +1258,21 @@ function renderHiders(hiders) {
   hiders.forEach(h => {
     if (!h.imageDataUrl) return;
     const img = new Image();
-    img.onload = () => ctx.drawImage(img, 0, 0);
+    img.onload = () => ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     img.src    = h.imageDataUrl;
   });
 }
 
 // ── Seeker 點擊開槍 ───────────────────────────────────────
+let seekerClickBound = false;
 function bindSeekerClick() {
+  if (seekerClickBound) return; // 只綁一次，避免每局累加監聽器
+  seekerClickBound = true;
   const vp = $('canvas-viewport');
   let pointerDownTime = 0;
 
   function shoot(clientX, clientY) {
+    if (State.myRole !== 'seeker' || State.phase !== 'seeker') return;
     if (State.panMode) return; // 拖曳模式下禁止開槍
     if (State.bullets <= 0) { showToast('子彈耗盡！', 'error'); return; }
     if (_isPinching) return;

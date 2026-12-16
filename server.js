@@ -12,7 +12,8 @@ const fs = require('fs');
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: '*' }
+  cors: { origin: '*' },
+  maxHttpBufferSize: 2 * 1024 * 1024, // 塗裝圖上限（另有長度驗證）
 });
 
 const PORT = process.env.PORT || 3000;
@@ -22,13 +23,10 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use('/map', express.static(path.join(__dirname, 'map')));
 
 // ── 地圖清單 API ──────────────────────────────────────────
-app.get('/api/maps', (req, res) => {
-  const mapDir = path.join(__dirname, 'map');
-  const files = fs.readdirSync(mapDir).filter(f =>
-    /\.(jpg|jpeg|png|webp)$/i.test(f)
-  );
-  res.json(files);
-});
+const MAP_FILES = fs.readdirSync(path.join(__dirname, 'map'))
+  .filter(f => /\.(jpg|jpeg|png|webp)$/i.test(f))
+  .sort();
+app.get('/api/maps', (req, res) => res.json(MAP_FILES));
 
 // ── 房間狀態儲存 ──────────────────────────────────────────
 /**
@@ -62,6 +60,28 @@ app.get('/api/maps', (req, res) => {
  */
 const rooms = new Map();
 
+// ── 輸入驗證工具 ──────────────────────────────────────────
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const validNickname = v => (typeof v === 'string' ? v.trim().slice(0, 16) : '');
+const finiteIn = (v, lo, hi, fallback) => {
+  const n = typeof v === 'number' ? v : NaN;
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fallback;
+};
+const MAX_IMAGE_CHARS = 1_500_000;
+const validImageDataUrl = v =>
+  v === null || v === undefined ? null :
+  (typeof v === 'string' && v.length <= MAX_IMAGE_CHARS &&
+   /^data:image\/(png|webp|jpeg);base64,/.test(v)) ? v : undefined; // undefined=不合法
+const newToken = () => require('crypto').randomUUID();
+const RECONNECT_GRACE_MS = 30_000;
+// 包裝 handler：任何惡意 payload 拋錯都不能讓 Node 掛掉
+function on(socket, event, fn) {
+  socket.on(event, (...args) => {
+    try { fn(...args); }
+    catch (e) { console.error(`[HandlerError] ${event}:`, e.message); }
+  });
+}
+
 // ── 工具函式 ─────────────────────────────────────────────
 
 /**
@@ -87,6 +107,7 @@ function serializePlayers(players) {
     ready: p.ready,
     role: p.role,
     eliminated: p.eliminated,
+    connected: p.connected !== false,
   }));
 }
 
@@ -95,7 +116,16 @@ function serializePlayers(players) {
  */
 function getPlayerRoom(socketId) {
   for (const [roomId, room] of rooms) {
-    if (room.players.has(socketId)) return { roomId, room };
+    for (const player of room.players.values()) {
+      if (player.socketId === socketId) return { roomId, room, player };
+    }
+  }
+  return null;
+}
+function findPlayerByToken(room, token) {
+  if (typeof token !== 'string' || !token) return null;
+  for (const player of room.players.values()) {
+    if (player.token === token) return player;
   }
   return null;
 }
@@ -173,7 +203,7 @@ function forceSubmitUnfinishedHiders(roomId) {
           imageDataUrl: null,
           submitted: true,
         });
-        io.to(sid).emit('forceSubmit');
+        if (player.socketId) io.to(player.socketId).emit('forceSubmit');
       }
     }
   }
@@ -189,22 +219,11 @@ function transitionToSeekerPhase(roomId) {
 
   room.phase = 'seeker';
 
-  // 組裝所有 Hider 資料 (不含 seeker)
+  // 只送塗裝圖：座標/碰撞盒/暱稱對應留在伺服器，避免 seeker 從封包作弊。
+  // 塗裝圖本身合成在地圖座標上，視覺呈現不受影響。
   const hidersInfo = [];
-  for (const [sid, data] of room.hiderData) {
-    const player = room.players.get(sid);
-    if (player) {
-      hidersInfo.push({
-        id: sid,
-        nickname: player.nickname,
-        x: data.x,
-        y: data.y,
-        poseId: data.poseId || 'stand',
-        hitHalfW: data.hitHalfW || 0.04,
-        hitHalfH: data.hitHalfH || 0.04,
-        imageDataUrl: data.imageDataUrl,
-      });
-    }
+  for (const [pid, data] of room.hiderData) {
+    if (room.players.has(pid)) hidersInfo.push({ imageDataUrl: data.imageDataUrl });
   }
 
   // 子彈數 = 玩家總數 × 2
@@ -214,6 +233,7 @@ function transitionToSeekerPhase(roomId) {
     hiders: hidersInfo,
     bullets: room.bullets,
     seekerId: room.seekerId,
+    mapIndex: room.mapIndex, // 此時才揭曉真地圖
   });
 
   // 開始 Seeker 計時器
@@ -247,13 +267,14 @@ io.on('connection', (socket) => {
   console.log(`[Connect] ${socket.id}`);
 
   // ─ 取得大廳房間列表 ────────────────────────────────────
-  socket.on('getRooms', () => {
+  on(socket, 'getRooms', () => {
     socket.emit('roomList', getLobbyRooms());
   });
 
   // ─ 建立房間 ────────────────────────────────────────────
-  socket.on('createRoom', ({ nickname }) => {
-    if (!nickname || nickname.trim() === '') {
+  on(socket, 'createRoom', (payload) => {
+    const nickname = isObj(payload) ? validNickname(payload.nickname) : '';
+    if (!nickname) {
       socket.emit('error', { message: '請輸入暱稱' });
       return;
     }
@@ -274,21 +295,21 @@ io.on('connection', (socket) => {
       seekerTime: 120,
     };
 
-    room.players.set(socket.id, {
-      id: socket.id,
-      nickname: nickname.trim().slice(0, 16),
-      ready: false,
-      role: null,
-      eliminated: false,
-    });
+    const player = {
+      id: newToken(), token: newToken(), socketId: socket.id,
+      nickname, ready: false, role: null, eliminated: false,
+      connected: true, disconnectTimer: null,
+    };
+    room.hostId = player.id;
+    room.players.set(player.id, player);
 
     rooms.set(roomId, room);
     socket.join(roomId);
 
     socket.emit('roomCreated', {
-      roomId,
+      roomId, playerId: player.id, token: player.token,
       players: serializePlayers(room.players),
-      isHost: true,
+      isHost: true, hostId: room.hostId,
     });
 
     broadcastRoomList(); // 通知所有人有新房間
@@ -296,12 +317,14 @@ io.on('connection', (socket) => {
   });
 
   // ─ 更新房間設定 ────────────────────────────────────────────
-  socket.on('updateSettings', ({ hiderTime, seekerTime }) => {
+  on(socket, 'updateSettings', (payload) => {
+    if (!isObj(payload)) return;
+    const { hiderTime, seekerTime } = payload;
     const found = getPlayerRoom(socket.id);
     if (!found) return;
-    const { roomId, room } = found;
+    const { roomId, room, player } = found;
 
-    if (room.hostId === socket.id && room.phase === 'lobby') {
+    if (room.hostId === player.id && room.phase === 'lobby') {
       room.hiderTime = Math.max(10, Math.min(300, parseInt(hiderTime) || 60));
       room.seekerTime = Math.max(30, Math.min(600, parseInt(seekerTime) || 120));
       
@@ -313,9 +336,10 @@ io.on('connection', (socket) => {
   });
 
   // ─ 加入房間 ────────────────────────────────────────────
-  socket.on('joinRoom', ({ roomId, nickname }) => {
-    const id = (roomId || '').trim().toUpperCase();
-    const name = (nickname || '').trim().slice(0, 16);
+  on(socket, 'joinRoom', (payload) => {
+    if (!isObj(payload)) { socket.emit('joinError', { message: '請填寫房間 ID 與暱稱' }); return; }
+    const id = typeof payload.roomId === 'string' ? payload.roomId.trim().toUpperCase().slice(0, 12) : '';
+    const name = validNickname(payload.nickname);
 
     if (!id || !name) {
       socket.emit('joinError', { message: '請填寫房間 ID 與暱稱' });
@@ -336,20 +360,19 @@ io.on('connection', (socket) => {
       return;
     }
 
-    room.players.set(socket.id, {
-      id: socket.id,
-      nickname: name,
-      ready: false,
-      role: null,
-      eliminated: false,
-    });
+    const player = {
+      id: newToken(), token: newToken(), socketId: socket.id,
+      nickname: name, ready: false, role: null, eliminated: false,
+      connected: true, disconnectTimer: null,
+    };
+    room.players.set(player.id, player);
 
     socket.join(id);
 
     socket.emit('joinSuccess', {
-      roomId: id,
+      roomId: id, playerId: player.id, token: player.token,
       players: serializePlayers(room.players),
-      isHost: false,
+      isHost: false, hostId: room.hostId,
     });
 
     // 廣播給其他人
@@ -361,16 +384,44 @@ io.on('connection', (socket) => {
     console.log(`[Room] ${name} joined ${id}`);
   });
 
+  // ─ 斷線重連（token 接續身分）────────────────────────────
+  on(socket, 'reconnectRoom', (payload) => {
+    if (!isObj(payload)) return;
+    const id = typeof payload.roomId === 'string' ? payload.roomId.trim().toUpperCase() : '';
+    const room = rooms.get(id);
+    if (!room) { socket.emit('reconnectFailed'); return; }
+    const player = findPlayerByToken(room, payload.token);
+    if (!player) { socket.emit('reconnectFailed'); return; }
+    if (player.disconnectTimer) { clearTimeout(player.disconnectTimer); player.disconnectTimer = null; }
+    player.socketId = socket.id;
+    player.connected = true;
+    socket.join(id);
+    const isSeeker = player.role === 'seeker';
+    socket.emit('reconnectSuccess', {
+      roomId: id, playerId: player.id, isHost: room.hostId === player.id, hostId: room.hostId,
+      phase: room.phase, role: player.role, seekerId: room.seekerId,
+      players: serializePlayers(room.players),
+      bullets: room.bullets,
+      // hider 階段 seeker 仍只看遮蓋地圖；seeker 階段才給真地圖
+      mapIndex: (!isSeeker || room.phase === 'seeker' || room.phase === 'result') ? room.mapIndex : null,
+      seekerMapIndex: isSeeker ? room.seekerMapIndex : null,
+      hiders: room.phase === 'seeker'
+        ? Array.from(room.hiderData.values()).map(d => ({ imageDataUrl: d.imageDataUrl })) : [],
+      hiderTime: room.hiderTime, seekerTime: room.seekerTime,
+    });
+    io.to(id).emit('playerReadyUpdate', { players: serializePlayers(room.players) });
+    broadcastRoomList();
+    console.log(`[Reconnect] ${player.nickname} -> ${id}`);
+  });
+
   // ─ 玩家準備 ────────────────────────────────────────────
-  socket.on('playerReady', () => {
+  on(socket, 'playerReady', () => {
     const found = getPlayerRoom(socket.id);
     if (!found) return;
     const { roomId, room } = found;
     if (room.phase !== 'lobby') return;
 
-    const player = room.players.get(socket.id);
-    if (!player) return;
-
+    const player = found.player;
     player.ready = !player.ready; // toggle
 
     io.to(roomId).emit('playerReadyUpdate', {
@@ -379,11 +430,11 @@ io.on('connection', (socket) => {
 
     // 檢查是否全員準備 (至少需要 2 人)
     const playerList = Array.from(room.players.values());
-    const allReady = playerList.length >= 2 && playerList.every(p => p.ready);
+    const allReady = playerList.filter(p=>p.connected).length >= 2 && playerList.filter(p=>p.connected).every(p => p.ready);
 
     if (allReady) {
       // 隨機選出 Seeker
-      const shuffled = [...playerList].sort(() => Math.random() - 0.5);
+      const shuffled = playerList.filter(p=>p.connected).sort(() => Math.random() - 0.5);
       const seeker = shuffled[0];
       room.seekerId = seeker.id;
 
@@ -394,7 +445,7 @@ io.on('connection', (socket) => {
       }
 
       // 隨機選兩張不同地圖：hider 用的真實地圖 & seeker 初始看到的遮蓋地圖
-      const mapCount = 4;
+      const mapCount = MAP_FILES.length;
       room.mapIndex = Math.floor(Math.random() * mapCount);
       // seeker 初始地圖必須和 hider 地圖不同
       room.seekerMapIndex = (room.mapIndex + 1 + Math.floor(Math.random() * (mapCount - 1))) % mapCount;
@@ -404,12 +455,14 @@ io.on('connection', (socket) => {
       broadcastRoomList(); // 房間進入遊戲，從公開列表移除
 
       // 廣播遊戲開始（每個玩家收到自己的角色）
-      for (const [sid, p] of room.players) {
-        io.to(sid).emit('gameStart', {
+      for (const p of room.players.values()) {
+        if (!p.socketId) continue;
+        io.to(p.socketId).emit('gameStart', {
           role: p.role,
           seekerId: room.seekerId,
-          mapIndex: room.mapIndex,
-          seekerMapIndex: room.seekerMapIndex,
+          // seeker 在 hider 階段不知道真地圖是哪張
+          mapIndex: p.role === 'seeker' ? null : room.mapIndex,
+          seekerMapIndex: p.role === 'seeker' ? room.seekerMapIndex : null,
           players: serializePlayers(room.players),
         });
       }
@@ -422,22 +475,25 @@ io.on('connection', (socket) => {
   });
 
   // ─ Hider 提交偽裝資料 ──────────────────────────────────
-  socket.on('submitHiderData', ({ x, y, poseId, hitHalfW, hitHalfH, imageDataUrl }) => {
+  on(socket, 'submitHiderData', (payload) => {
+    if (!isObj(payload)) return;
     const found = getPlayerRoom(socket.id);
     if (!found) return;
-    const { roomId, room } = found;
+    const { roomId, room, player } = found;
     if (room.phase !== 'hider') return;
-
-    const player = room.players.get(socket.id);
     if (!player || player.role !== 'hider') return;
-
-    room.hiderData.set(socket.id, {
-      x: Math.max(0, Math.min(1, x)),
-      y: Math.max(0, Math.min(1, y)),
-      poseId: poseId || 'stand',
-      hitHalfW: hitHalfW || 0.04,
-      hitHalfH: hitHalfH || 0.04,
-      imageDataUrl: imageDataUrl || null,
+    const imageDataUrl = validImageDataUrl(payload.imageDataUrl);
+    if (imageDataUrl === undefined) {
+      socket.emit('error', { message: '塗裝圖太大或格式不正確，請再試一次' });
+      return;
+    }
+    room.hiderData.set(player.id, {
+      x: finiteIn(payload.x, 0, 1, 0.5),
+      y: finiteIn(payload.y, 0, 1, 0.5),
+      poseId: typeof payload.poseId === 'string' ? payload.poseId.slice(0, 20) : 'stand',
+      hitHalfW: finiteIn(payload.hitHalfW, 0.01, 0.2, 0.04),
+      hitHalfH: finiteIn(payload.hitHalfH, 0.01, 0.2, 0.04),
+      imageDataUrl,
       submitted: true,
     });
 
@@ -459,13 +515,13 @@ io.on('connection', (socket) => {
   });
 
   // ─ Seeker 開槍 ─────────────────────────────────────────
-  socket.on('seekerShoot', ({ x, y }) => {
+  on(socket, 'seekerShoot', (payload) => {
+    if (!isObj(payload) || !Number.isFinite(payload.x) || !Number.isFinite(payload.y)) return;
+    const { x, y } = payload;
     const found = getPlayerRoom(socket.id);
     if (!found) return;
-    const { roomId, room } = found;
+    const { roomId, room, player } = found;
     if (room.phase !== 'seeker') return;
-
-    const player = room.players.get(socket.id);
     if (!player || player.role !== 'seeker') return;
     if (room.bullets <= 0) return;
 
@@ -520,49 +576,53 @@ io.on('connection', (socket) => {
     }
   });
 
-  // ─ 斷線處理 ────────────────────────────────────────────
-  socket.on('disconnect', () => {
+  // ─ 斷線處理（保留座位 30 秒供重連）─────────────────────
+  on(socket, 'disconnect', () => {
     console.log(`[Disconnect] ${socket.id}`);
-
     const found = getPlayerRoom(socket.id);
     if (!found) return;
-    const { roomId, room } = found;
-
-    room.players.delete(socket.id);
-
-    if (room.players.size === 0) {
-      // 清除房間
-      if (room.hiderTimer) clearInterval(room.hiderTimer);
-      rooms.delete(roomId);
-      broadcastRoomList();
-      console.log(`[Room] ${roomId} deleted (empty)`);
-      return;
-    }
-
-    // 若房主離開，轉移給第一位玩家
-    if (room.hostId === socket.id) {
-      room.hostId = room.players.keys().next().value;
-    }
-
-    io.to(roomId).emit('playerLeft', {
-      players: serializePlayers(room.players),
-      leftId: socket.id,
+    const { roomId, room, player } = found;
+    player.connected = false;
+    player.socketId = null;
+    io.to(roomId).emit('playerDisconnected', {
+      players: serializePlayers(room.players), leftId: player.id,
     });
+    broadcastRoomList();
 
-    broadcastRoomList(); // 更新房間人數
+    player.disconnectTimer = setTimeout(() => {
+      player.disconnectTimer = null;
+      if (player.connected) return; // 已重連
+      const r = rooms.get(roomId);
+      if (!r || !r.players.has(player.id)) return;
+      r.players.delete(player.id);
+      r.hiderData.delete(player.id);
 
-    // 若遊戲中 Seeker 或所有 Hider 都離開，提前結束
-    if (room.phase === 'seeker' || room.phase === 'hider') {
-      const seekerGone = room.seekerId === socket.id;
-      const remainingHiders = Array.from(room.players.values())
-        .filter(p => p.role === 'hider');
-
-      if (seekerGone) {
-        endGame(roomId, 'hider');
-      } else if (remainingHiders.length === 0) {
-        endGame(roomId, 'seeker');
+      if (r.players.size === 0) {
+        if (r.hiderTimer) clearInterval(r.hiderTimer);
+        if (r.seekerTimer) clearInterval(r.seekerTimer);
+        rooms.delete(roomId);
+        broadcastRoomList();
+        console.log(`[Room] ${roomId} deleted (empty)`);
+        return;
       }
-    }
+      if (r.hostId === player.id) {
+        r.hostId = r.players.keys().next().value;
+      }
+      io.to(roomId).emit('playerLeft', {
+        players: serializePlayers(r.players),
+        leftId: player.id,
+        hostId: r.hostId,
+      });
+      broadcastRoomList();
+
+      if (r.phase === 'seeker' || r.phase === 'hider') {
+        const seekerGone = r.seekerId === player.id;
+        const remainingHiders = Array.from(r.players.values())
+          .filter(p => p.role === 'hider');
+        if (seekerGone) endGame(roomId, 'hider');
+        else if (remainingHiders.length === 0) endGame(roomId, 'seeker');
+      }
+    }, RECONNECT_GRACE_MS);
   });
 });
 
@@ -602,6 +662,7 @@ function endGame(roomId, winner) {
     }
     io.to(roomId).emit('returnToLobby', {
       players: serializePlayers(r.players),
+      hostId: r.hostId,
     });
     broadcastRoomList(); // 房間回到大廳，重新公開
   }, 8000);
